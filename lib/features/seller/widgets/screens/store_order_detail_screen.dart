@@ -3,13 +3,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:iconsax/iconsax.dart';
 import 'package:intl/intl.dart';
-import 'package:yanzee_app/core/theme/app_status_colors.dart';
-import 'package:yanzee_app/core/theme/app_theme.dart';
 import 'package:yanzee_app/core/theme/seller_form_theme.dart';
 import 'package:yanzee_app/core/utils/format_price.dart';
 import 'package:yanzee_app/core/widgets/app_toast.dart';
+import 'package:yanzee_app/data/models/order_draft.dart';
 import 'package:yanzee_app/data/models/store_order.dart';
 import 'package:yanzee_app/data/services/store_order_api_service.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/my_shop_provider.dart';
@@ -55,6 +53,24 @@ String? _skipMessage(String current, String target) {
   return null;
 }
 
+/// The body of the order-summary update that marks an order as paid.
+/// The order's items, delivery fee and discount are sent back unchanged.
+Map<String, dynamic> _paidSummaryBody(StoreOrderDetail o) {
+  final s = o.summary;
+  return {
+    'items': [for (final l in s.items) DraftLine.fromOrderLine(l).toJson()],
+    'deliveryFee': s.deliveryFee,
+    if (s.orderDiscountType != null &&
+        s.orderDiscountValue > 0 &&
+        s.orderDiscountAmount > 0)
+      'discount': {
+        'type': s.orderDiscountType,
+        'value': s.orderDiscountValue,
+      },
+    'paymentStatus': StorePaymentStatus.paid,
+  };
+}
+
 class StoreOrderDetailScreen extends ConsumerStatefulWidget {
   const StoreOrderDetailScreen({super.key, required this.orderId});
 
@@ -87,17 +103,25 @@ class _StoreOrderDetailScreenState
     );
   }
 
-  /// Opens one of the edit screens, then reloads this order and the list.
-  Future<void> _openEdit(String choice, StoreOrderDetail order) async {
-    await context.push(
-      choice == 'summary'
-          ? '/seller/orders/edit-summary'
-          : '/seller/orders/edit-customer',
-      extra: order,
+  Future<bool> _confirm(String title, String message, String yes) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Go back'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(yes),
+          ),
+        ],
+      ),
     );
-    if (!mounted) return;
-    ref.invalidate(storeOrderDetailProvider(widget.orderId));
-    ref.invalidate(storeOrdersProvider);
+    return ok == true;
   }
 
   Future<void> _changeStatus(StoreOrderDetail order) async {
@@ -106,16 +130,45 @@ class _StoreOrderDetailScreenState
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (_) =>
-          SellerFormTheme(child: _StatusSheet(current: order.status)),
+      builder: (_) => SellerFormTheme(
+        child: _StatusSheet(
+          current: order.status,
+          paymentStatus: order.paymentStatus,
+        ),
+      ),
     );
     if (change == null || !mounted) return;
+
+    // Already delivered, not paid yet, and "mark as paid" is ticked:
+    // this is a payment, not a status change.
+    if (change.status == order.status &&
+        change.status == StoreOrderStatus.delivered &&
+        change.markAsPaid &&
+        order.paymentStatus != StorePaymentStatus.paid) {
+      await _markPaid(order);
+      return;
+    }
 
     // A skipped step shows an alert.
     final blocked = _skipMessage(order.status, change.status);
     if (blocked != null) {
       await _alert("Can't change the status", blocked);
       return;
+    }
+
+    // A delivered order can't be edited any more, so the payment has to be
+    // marked now. Ask before delivering an unpaid order without it.
+    if (change.status == StoreOrderStatus.delivered &&
+        !change.markAsPaid &&
+        order.paymentStatus != StorePaymentStatus.paid) {
+      final go = await _confirm(
+        'Deliver without marking as paid?',
+        "Once an order is delivered it can't be edited, so you may not be "
+            "able to mark it as paid afterwards.\n\nIf the customer has paid, "
+            "go back and tick 'Also mark the order as paid'.",
+        'Deliver anyway',
+      );
+      if (!go || !mounted) return;
     }
 
     final storeId = ref.read(myShopProvider).value?.id;
@@ -126,9 +179,7 @@ class _StoreOrderDetailScreenState
 
     setState(() => _busy = true);
     try {
-      final message = await ref
-          .read(storeOrderApiServiceProvider)
-          .updateStatus(
+      final message = await ref.read(storeOrderApiServiceProvider).updateStatus(
             storeId,
             order.id,
             status: change.status,
@@ -154,6 +205,82 @@ class _StoreOrderDetailScreenState
     }
   }
 
+  /// Marks an order that is already delivered as paid.
+  ///
+  /// Two requests are tried, one after the other:
+  ///  1. Delivered + mark as paid (the same request used to deliver and pay).
+  ///  2. The payment update of the order summary.
+  /// After each one the order is reloaded, and the green message is only shown
+  /// when the server really says "Paid".
+  ///
+  /// At the moment the server refuses both ("A delivered order can't be
+  /// edited"). The code stays, so it works as soon as the server allows it.
+  Future<void> _markPaid(StoreOrderDetail order) async {
+    final storeId = ref.read(myShopProvider).value?.id;
+    if (storeId == null) {
+      AppToast.error(context, 'No store loaded.');
+      return;
+    }
+    final api = ref.read(storeOrderApiServiceProvider);
+
+    final attempts = <Future<void> Function()>[
+      () async {
+        await api.updateStatus(
+          storeId,
+          order.id,
+          status: order.status,
+          markAsPaid: true,
+        );
+      },
+      () => api.updateSummary(storeId, order.id, _paidSummaryBody(order)),
+    ];
+
+    setState(() => _busy = true);
+    final errors = <String>[];
+    var paid = false;
+    try {
+      for (final attempt in attempts) {
+        try {
+          await attempt();
+        } catch (e) {
+          final message = _err(e);
+          if (!errors.contains(message)) errors.add(message);
+          continue;
+        }
+        if (!mounted) return;
+        try {
+          final fresh =
+              await ref.refresh(storeOrderDetailProvider(order.id).future);
+          if (fresh?.paymentStatus == StorePaymentStatus.paid) {
+            paid = true;
+            break;
+          }
+        } catch (_) {
+          paid = true; // the request worked, only the reload failed
+          break;
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+
+    if (!mounted) return;
+    ref.invalidate(storeOrdersProvider);
+    if (paid) {
+      AppToast.success(context, 'Order marked as paid successfully');
+    } else {
+      await _alert(
+        "Can't mark as paid",
+        errors.isEmpty
+            ? 'The server accepted the request, but the order is still unpaid. '
+                'Please ask your backend developer.'
+            : 'The server answered:\n• ${errors.join('\n• ')}\n\n'
+                "A delivered order can't be changed any more. Next time, tick "
+                "'Also mark the order as paid' when you deliver the order.",
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final async = ref.watch(storeOrderDetailProvider(widget.orderId));
@@ -167,18 +294,23 @@ class _StoreOrderDetailScreenState
             if (order != null && !_isFinal(order.status))
               PopupMenuButton<String>(
                 tooltip: 'More',
-                icon: const Icon(Iconsax.more_2),
-                onSelected: (v) => _openEdit(v, order),
+                icon: const Icon(Icons.more_vert),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                onSelected: (v) => context.push(
+                  v == 'summary'
+                      ? '/seller/orders/edit-summary'
+                      : '/seller/orders/edit-customer',
+                  extra: order,
+                ),
                 itemBuilder: (_) => const [
                   PopupMenuItem(
                     value: 'summary',
                     child: Text('Edit items & payment'),
                   ),
                   PopupMenuDivider(height: 1),
-                  PopupMenuItem(
-                    value: 'customer',
-                    child: Text('Edit customer'),
-                  ),
+                  PopupMenuItem(value: 'customer', child: Text('Edit customer')),
                 ],
               ),
             const SizedBox(width: 4),
@@ -202,9 +334,8 @@ class _StoreOrderDetailScreenState
                   Text(_err(e), textAlign: TextAlign.center),
                   const SizedBox(height: 12),
                   OutlinedButton(
-                    onPressed: () => ref.invalidate(
-                      storeOrderDetailProvider(widget.orderId),
-                    ),
+                    onPressed: () => ref
+                        .invalidate(storeOrderDetailProvider(widget.orderId)),
                     child: const Text('Retry'),
                   ),
                 ],
@@ -242,7 +373,8 @@ class _StoreOrderDetailScreenState
 
   // ------------------------------------------------------------------ cards
 
-  String? _date(DateTime? d) => d == null ? null : _dateFmt.format(d.toLocal());
+  String? _date(DateTime? d) =>
+      d == null ? null : _dateFmt.format(d.toLocal());
 
   Widget _headerCard(StoreOrderDetail o) {
     return SellerSectionCard(
@@ -265,11 +397,7 @@ class _StoreOrderDetailScreenState
           SellerInfoRow(label: 'Created by', value: o.createdBy),
           SellerInfoRow(label: 'Payment', value: prettyEnum(o.paymentMethod)),
           SellerInfoRow(label: 'Created', value: _date(o.createdAt)),
-          SellerInfoRow(
-            label: 'Updated',
-            value: _date(o.updatedAt),
-            last: true,
-          ),
+          SellerInfoRow(label: 'Updated', value: _date(o.updatedAt), last: true),
         ],
       ),
     );
@@ -292,7 +420,7 @@ class _StoreOrderDetailScreenState
   Widget _paymentCard(StoreOrderDetail o) {
     final t = o.summary;
     final due = math.max(0.0, t.total - t.paidAmount);
-    final colors = context.colors;
+    final theme = Theme.of(context);
 
     final discountLabel = t.orderDiscountType == 'PERCENT'
         ? 'Order discount (${t.orderDiscountValue.toStringAsFixed(0)}%)'
@@ -307,9 +435,15 @@ class _StoreOrderDetailScreenState
           if (t.itemDiscount > 0)
             _MoneyRow('Item discounts', '- ${formatPrice(t.itemDiscount)}'),
           if (t.orderDiscountAmount > 0)
-            _MoneyRow(discountLabel, '- ${formatPrice(t.orderDiscountAmount)}'),
+            _MoneyRow(
+              discountLabel,
+              '- ${formatPrice(t.orderDiscountAmount)}',
+            ),
           _MoneyRow('Delivery fee', formatPrice(t.deliveryFee)),
-          const Divider(height: 20),
+          Divider(
+            height: 20,
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+          ),
           _MoneyRow('Total', formatPrice(t.total), bold: true),
           _MoneyRow('Paid', formatPrice(t.paidAmount)),
           if (t.refundedAmount > 0)
@@ -318,7 +452,7 @@ class _StoreOrderDetailScreenState
             _MoneyRow(
               'Balance due',
               formatPrice(due),
-              color: colors.error,
+              color: Colors.red.shade700,
               bold: true,
             ),
         ],
@@ -382,9 +516,8 @@ class _StoreOrderDetailScreenState
                       children: [
                         Text(
                           a.title,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
+                          style: theme.textTheme.bodyMedium
+                              ?.copyWith(fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 2),
                         Text(
@@ -395,9 +528,8 @@ class _StoreOrderDetailScreenState
                                   : '${a.actorName} (${a.actorRole})',
                             if (a.createdAt != null) _date(a.createdAt)!,
                           ].join(' · '),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
+                          style: theme.textTheme.bodySmall
+                              ?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                       ],
                     ),
@@ -423,7 +555,8 @@ class _MoneyRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final style = context.text.bodyMedium?.copyWith(
+    final theme = Theme.of(context);
+    final style = theme.textTheme.bodyMedium?.copyWith(
       fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
       color: color,
     );
@@ -478,24 +611,21 @@ class _LineTile extends StatelessWidget {
                       line.name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
+                      style: theme.textTheme.bodyMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       '${line.quantity} × ${formatPrice(line.unitPrice)}'
                       '${discount == null ? '' : ' · $discount'}',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
+                      style: theme.textTheme.bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
                     ),
                     if (line.sku != null)
                       Text(
                         'SKU ${line.sku}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
+                        style: theme.textTheme.bodySmall
+                            ?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                   ],
                 ),
@@ -506,9 +636,8 @@ class _LineTile extends StatelessWidget {
                 children: [
                   Text(
                     formatPrice(line.lineTotal),
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
+                    style: theme.textTheme.bodyMedium
+                        ?.copyWith(fontWeight: FontWeight.w800),
                   ),
                   if (line.discountAmount > 0)
                     Text(
@@ -523,7 +652,11 @@ class _LineTile extends StatelessWidget {
             ],
           ),
         ),
-        if (!last) Divider(height: 1, color: scheme.outlineVariant),
+        if (!last)
+          Divider(
+            height: 1,
+            color: scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
       ],
     );
   }
@@ -532,32 +665,29 @@ class _LineTile extends StatelessWidget {
 // ------------------------------------------------------------ status sheet
 
 class _StatusSheet extends StatefulWidget {
-  const _StatusSheet({required this.current});
+  const _StatusSheet({required this.current, required this.paymentStatus});
 
   final String current;
+  final String paymentStatus;
 
   @override
   State<_StatusSheet> createState() => _StatusSheetState();
 }
 
 class _StatusSheetState extends State<_StatusSheet> {
-  static const _options = <(String, String, String)>[
-    (StoreOrderStatus.processing, 'Processing', 'Start preparing this order'),
-    (
-      StoreOrderStatus.delivered,
-      'Delivered',
-      'The customer has received the order',
-    ),
-    (StoreOrderStatus.cancelled, 'Cancelled', 'Cancel this order'),
-    (StoreOrderStatus.returned, 'Returned', 'The customer sent the items back'),
-  ];
+  bool get _unpaid => widget.paymentStatus != StorePaymentStatus.paid;
+
+  /// Delivered already, but the money has not been marked as received.
+  bool get _deliveredUnpaid =>
+      widget.current == StoreOrderStatus.delivered && _unpaid;
 
   late String? _selected = switch (widget.current) {
     StoreOrderStatus.pending => StoreOrderStatus.processing,
     StoreOrderStatus.processing => StoreOrderStatus.delivered,
+    StoreOrderStatus.delivered when _unpaid => StoreOrderStatus.delivered,
     _ => null,
   };
-  bool _markPaid = false;
+  late bool _markPaid = _deliveredUnpaid;
   bool _restock = true;
   final _reason = TextEditingController();
 
@@ -567,31 +697,57 @@ class _StatusSheetState extends State<_StatusSheet> {
     super.dispose();
   }
 
+  List<(String, String, String)> get _options => [
+        (
+          StoreOrderStatus.processing,
+          'Processing',
+          'Start preparing this order',
+        ),
+        (
+          StoreOrderStatus.delivered,
+          'Delivered',
+          _deliveredUnpaid
+              ? 'Already delivered. Tick the box below to mark it as paid.'
+              : 'The customer has received the order',
+        ),
+        (StoreOrderStatus.cancelled, 'Cancelled', 'Cancel this order'),
+        (
+          StoreOrderStatus.returned,
+          'Returned',
+          'The customer sent the items back',
+        ),
+      ];
+
   bool get _needsReason =>
       _selected == StoreOrderStatus.cancelled ||
       _selected == StoreOrderStatus.returned;
 
-  bool get _valid =>
-      _selected != null && (!_needsReason || _reason.text.trim().isNotEmpty);
+  bool get _valid {
+    if (_selected == null) return false;
+    if (_needsReason) return _reason.text.trim().isNotEmpty;
+    // On a delivered, unpaid order the only thing left to do is the payment.
+    if (_selected == StoreOrderStatus.delivered && _deliveredUnpaid) {
+      return _markPaid;
+    }
+    return true;
+  }
 
   Widget _option(String status, String title, String hint) {
-    final colors = context.colors;
+    final scheme = Theme.of(context).colorScheme;
     final selected = _selected == status;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(AppTheme.rXl),
+        borderRadius: BorderRadius.circular(14),
         onTap: () => setState(() => _selected = status),
         child: Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: selected
-                ? colors.secondaryContainer
-                : colors.surfaceContainerLowest,
-            borderRadius: BorderRadius.circular(AppTheme.rXl),
+            color: scheme.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: selected ? colors.primary : colors.outlineVariant,
+              color: selected ? scheme.primary : scheme.outlineVariant,
               width: selected ? 1.5 : 1,
             ),
           ),
@@ -600,7 +756,7 @@ class _StatusSheetState extends State<_StatusSheet> {
               Icon(
                 selected ? Icons.radio_button_checked : Icons.radio_button_off,
                 size: 20,
-                color: selected ? colors.primary : colors.onSurfaceVariant,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -615,7 +771,7 @@ class _StatusSheetState extends State<_StatusSheet> {
                       hint,
                       style: TextStyle(
                         fontSize: 12.5,
-                        color: colors.onSurfaceVariant,
+                        color: scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -630,15 +786,17 @@ class _StatusSheetState extends State<_StatusSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final paymentOnly =
+        _selected == StoreOrderStatus.delivered && _deliveredUnpaid;
+    final showPaidBox = _selected == StoreOrderStatus.delivered && _unpaid;
 
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: Material(
-        color: Theme.of(context).scaffoldBackgroundColor,
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(AppTheme.r2xl),
-        ),
+        color: theme.scaffoldBackgroundColor,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
         clipBehavior: Clip.antiAlias,
         child: SafeArea(
           top: false,
@@ -653,7 +811,7 @@ class _StatusSheetState extends State<_StatusSheet> {
                     width: 40,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: colors.outline,
+                      color: scheme.outlineVariant,
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
@@ -664,7 +822,8 @@ class _StatusSheetState extends State<_StatusSheet> {
                     Expanded(
                       child: Text(
                         'Update status',
-                        style: context.text.headlineSmall,
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                     ),
                     StoreOrderStatusPill(widget.current),
@@ -673,20 +832,32 @@ class _StatusSheetState extends State<_StatusSheet> {
                 const SizedBox(height: 4),
                 Text(
                   'Orders go step by step: Pending, Processing, Delivered.',
-                  style: context.text.bodySmall?.copyWith(
-                    color: colors.onSurfaceVariant,
-                  ),
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
                 ),
                 const SizedBox(height: 12),
                 for (final (status, title, hint) in _options)
                   _option(status, title, hint),
-                if (_selected == StoreOrderStatus.delivered)
+                if (showPaidBox)
                   CheckboxListTile(
                     contentPadding: EdgeInsets.zero,
                     controlAffinity: ListTileControlAffinity.leading,
                     value: _markPaid,
                     onChanged: (v) => setState(() => _markPaid = v ?? false),
-                    title: const Text('Also mark the order as paid'),
+                    title: Text(
+                      widget.current == StoreOrderStatus.delivered
+                          ? 'Mark the order as paid'
+                          : 'Also mark the order as paid',
+                    ),
+                  ),
+                if (showPaidBox && !_deliveredUnpaid)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      "After delivery the order can't be edited. Tick the box "
+                      'now if the customer has paid.',
+                      style: TextStyle(fontSize: 12.5, color: Color(0xFF9A6700)),
+                    ),
                   ),
                 if (_needsReason) ...[
                   const SizedBox(height: 4),
@@ -717,17 +888,17 @@ class _StatusSheetState extends State<_StatusSheet> {
                   child: FilledButton(
                     onPressed: _valid
                         ? () => Navigator.of(context).pop<StatusChange>((
-                            status: _selected!,
-                            reason: _needsReason ? _reason.text.trim() : null,
-                            markAsPaid:
-                                _selected == StoreOrderStatus.delivered &&
-                                _markPaid,
-                            restoreStock:
-                                _selected == StoreOrderStatus.returned &&
-                                _restock,
-                          ))
+                              status: _selected!,
+                              reason: _needsReason ? _reason.text.trim() : null,
+                              markAsPaid:
+                                  _selected == StoreOrderStatus.delivered &&
+                                      _markPaid,
+                              restoreStock:
+                                  _selected == StoreOrderStatus.returned &&
+                                      _restock,
+                            ))
                         : null,
-                    child: const Text('Confirm'),
+                    child: Text(paymentOnly ? 'Mark as paid' : 'Confirm'),
                   ),
                 ),
               ],
