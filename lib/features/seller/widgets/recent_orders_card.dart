@@ -5,7 +5,7 @@ import 'package:yanzee_app/core/theme/app_status_colors.dart';
 import 'package:yanzee_app/core/theme/app_theme.dart';
 import 'package:yanzee_app/core/utils/format_price.dart';
 import 'package:yanzee_app/data/models/seller_models.dart';
-import 'package:yanzee_app/features/seller/widgets/order_status_badge.dart';
+import 'package:yanzee_app/features/seller/widgets/store_order_widgets.dart';
 
 class RecentOrdersCard extends StatelessWidget {
   final List<SellerOrder> orders;
@@ -107,6 +107,8 @@ class RecentOrdersCard extends StatelessWidget {
                               order.productName.isNotEmpty
                                   ? order.productName
                                   : 'Order #${order.id}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w600,
@@ -115,6 +117,8 @@ class RecentOrdersCard extends StatelessWidget {
                             const SizedBox(height: 2),
                             Text(
                               '${order.customerName} · ${dateFmt.format(order.date)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 11.5,
                                 color: colors.onSurfaceVariant,
@@ -135,7 +139,7 @@ class RecentOrdersCard extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          OrderStatusBadge(status: order.status),
+                          StoreOrderStatusPill(order.status),
                         ],
                       ),
                     ],

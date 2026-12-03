@@ -11,6 +11,7 @@ import 'package:yanzee_app/data/models/order_draft.dart';
 import 'package:yanzee_app/data/models/store_order.dart';
 import 'package:yanzee_app/data/services/store_order_api_service.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/my_shop_provider.dart';
+import 'package:yanzee_app/features/seller/widgets/providers/seller_dashboard_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/seller_inventory_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/store_orders_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/seller_detail_widgets.dart';
@@ -194,6 +195,7 @@ class _StoreOrderDetailScreenState
       // Cancelling or returning an order can put stock back.
       ref.invalidate(sellerStockProvider);
       ref.invalidate(allStockItemsProvider);
+      ref.invalidate(sellerDashboardProvider);
       if (!mounted) return;
       AppToast.success(context, message);
     } catch (e) {
@@ -266,6 +268,7 @@ class _StoreOrderDetailScreenState
 
     if (!mounted) return;
     ref.invalidate(storeOrdersProvider);
+    ref.invalidate(sellerDashboardProvider);
     if (paid) {
       AppToast.success(context, 'Order marked as paid successfully');
     } else {

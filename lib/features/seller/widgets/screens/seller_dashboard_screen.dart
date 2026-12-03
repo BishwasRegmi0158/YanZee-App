@@ -13,7 +13,7 @@ import 'package:yanzee_app/features/seller/widgets/providers/seller_store_provid
 import 'package:yanzee_app/features/seller/widgets/revenue_line_chart.dart';
 import 'package:yanzee_app/features/seller/widgets/stat_card.dart';
 import 'package:yanzee_app/features/seller/widgets/recent_orders_card.dart';
-import 'package:yanzee_app/features/seller/widgets/order_detail_sheet.dart';
+import 'package:yanzee_app/features/seller/widgets/screens/store_order_detail_screen.dart';
 
 class SellerDashboardScreen extends ConsumerWidget {
   const SellerDashboardScreen({super.key});
@@ -47,8 +47,11 @@ class SellerDashboardScreen extends ConsumerWidget {
                 left: StatCard(
                   label: 'Total Revenue',
                   value: 'Rs ${formatNepaliStyle(stats.totalRevenue)}',
-                  subtext: '+${stats.revenueMoMPercent}% MoM',
-                  subtextColor: status.successFg,
+                  subtext:
+                      '${stats.revenueMoMPercent >= 0 ? '+' : ''}${stats.revenueMoMPercent}% MoM',
+                  subtextColor: stats.revenueMoMPercent >= 0
+                      ? status.successFg
+                      : context.colors.error,
                 ),
                 right: StatCard(
                   label: 'Total Orders',
@@ -90,8 +93,11 @@ class SellerDashboardScreen extends ConsumerWidget {
               RecentOrdersCard(
                 orders: stats.recentOrders,
                 totalCount: stats.totalOrders,
-                onOrderTap: (order) =>
-                    showOrderDetailSheet(context, ref, order),
+                onOrderTap: (order) => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => StoreOrderDetailScreen(orderId: order.id),
+                  ),
+                ),
               ),
             ],
           ),

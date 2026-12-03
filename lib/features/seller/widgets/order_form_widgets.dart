@@ -11,6 +11,7 @@ import 'package:yanzee_app/data/models/store_order.dart';
 import 'package:yanzee_app/data/services/customer_api_service.dart';
 import 'package:yanzee_app/data/services/sale_items_api_service.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/my_shop_provider.dart';
+import 'package:yanzee_app/features/seller/widgets/providers/seller_dashboard_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/seller_inventory_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/seller_products_provider.dart';
 import 'package:yanzee_app/features/seller/widgets/providers/store_orders_provider.dart';
@@ -26,6 +27,7 @@ void invalidateAfterOrder(WidgetRef ref) {
   ref.invalidate(sellerStockProvider);
   ref.invalidate(allStockItemsProvider);
   ref.invalidate(sellerProductsProvider);
+  ref.invalidate(sellerDashboardProvider);
 }
 
 /// The body of POST /orders, used by the order form and by POS.
